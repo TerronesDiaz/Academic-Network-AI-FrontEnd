@@ -385,6 +385,8 @@
 	function message(value: unknown) { return userError(value); }
 </script>
 
+<svelte:head><title>{project?.name ? `${project.name} · AcademicNetwork` : `${m.nav_projects()} · AcademicNetwork`}</title></svelte:head>
+
 <div class="app-page">
 {#if loading}<p class="empty-state">{m.common_loading()}</p>{:else if project}
 	<header class="page-header">

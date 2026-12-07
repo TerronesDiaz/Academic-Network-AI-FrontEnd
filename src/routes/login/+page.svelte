@@ -25,6 +25,8 @@
 	}
 </script>
 
+<svelte:head><title>{m.login_subtitle()} · AcademicNetwork</title></svelte:head>
+
 <div class="flex min-h-[calc(100vh-7rem)] items-center justify-center px-4 py-10">
 	<main class="w-full max-w-md">
 		<header class="mb-6 border-b border-gray-200 pb-5">

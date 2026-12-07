@@ -3,11 +3,14 @@
 	import { browser } from '$app/environment';
 	import { goto } from '$app/navigation';
 	import { auth } from '$lib/auth';
+	import { role } from '$lib/role';
+	import ClientPublicationView from '$lib/components/ClientPublicationView.svelte';
 	import { getPublication, getDimensionsEvidence, acquireDimensionsEvidence, type DimensionsEvidenceResponse } from '$lib/api/client';
 	import type { PublicationAuthor, PublicationDetail } from '$lib/api/types';
 	import * as m from '$lib/paraglide/messages.js';
 	import { formatDate, formatNumber } from '$lib/i18n/format';
 	import { userError } from '$lib/i18n/errors';
+	import { pathWithQuery, resolveBack, withBack } from '$lib/navigation';
 
 	let publicationId = Number($page.params.id);
 	let pub = $state<PublicationDetail | null>(null);
@@ -21,11 +24,14 @@
 	let backLabel = $state(m.common_back_to({ target: m.publications_title() }));
 
 	$effect(() => {
-		const from = $page.url.searchParams.get('from');
-		const fromLabel = $page.url.searchParams.get('fromLabel');
-		if (from) {
-			backUrl = from;
-			backLabel = fromLabel ? m.common_back_to({ target: fromLabel }) : m.common_back();
+		// The stored way back keeps the origin's full address (filters, sort, page, tab) so returning restores it.
+		const back = resolveBack($page.url);
+		if (back) {
+			backUrl = back.from;
+			backLabel = back.label ? m.common_back_to({ target: back.label }) : m.common_back();
+		} else {
+			backUrl = '/publications';
+			backLabel = m.common_back_to({ target: m.publications_title() });
 		}
 	});
 
@@ -36,22 +42,34 @@
 	async function fetchData() {
 		loading = true;
 		error = '';
+		const id = Number($page.params.id);
+		publicationId = id;
+		// Responses for a publication the user already left are discarded.
+		const stale = () => id !== publicationId;
 		try {
-			publicationId = Number($page.params.id);
-			pub = await getPublication(publicationId);
+			const data = await getPublication(id);
+			if (stale()) return;
+			pub = data;
 			dimensions = null;
 			dimensionsError = '';
-			try { dimensions = await getDimensionsEvidence(publicationId); }
-			catch (e) { dimensionsError = userError(e, m.dimensions_error()); }
+			try {
+				const evidenceData = await getDimensionsEvidence(id);
+				if (!stale()) dimensions = evidenceData;
+			} catch (e) {
+				if (!stale()) dimensionsError = userError(e, m.dimensions_error());
+			}
 		} catch (e) {
-			error = userError(e, m.publication_load_error());
+			if (!stale()) error = userError(e, m.publication_load_error());
 		} finally {
-			loading = false;
+			if (!stale()) loading = false;
 		}
 	}
 
+	let clientView = $derived($role.clientView);
+	let routeId = $derived(Number($page.params.id));
+
 	$effect(() => {
-		if (browser && $auth) fetchData();
+		if (browser && $auth && !clientView) fetchData();
 	});
 
 	function fmtDate(d: string | null) {
@@ -102,7 +120,7 @@
 
 	function authorHref(author: PublicationAuthor, p: PublicationDetail) {
 		const label = p.title.length > 60 ? p.title.substring(0, 57) + '…' : p.title;
-		return `/authors/${author.author_id}?from=/publications/${p.id}&fromLabel=${encodeURIComponent(m.publication_back_label({ title: label }))}`;
+		return withBack(`/authors/${author.author_id}`, pathWithQuery($page.url), m.publication_back_label({ title: label }));
 	}
 
 	async function acquireDimensions() {
@@ -137,6 +155,13 @@
 	);
 </script>
 
+<svelte:head>
+	{#if !clientView}<title>{pub?.title ? `${pub.title} · AcademicNetwork` : `${m.publications_title()} · AcademicNetwork`}</title>{/if}
+</svelte:head>
+
+{#if clientView}
+	<ClientPublicationView publicationId={routeId} {backUrl} {backLabel} />
+{:else}
 <div class="app-page">
 	{#if loading}
 		<div class="space-y-4 animate-pulse" aria-hidden="true">
@@ -411,3 +436,4 @@
 		{/if}
 	{/if}
 </div>
+{/if}

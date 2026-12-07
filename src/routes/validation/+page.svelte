@@ -2,6 +2,7 @@
 	import { goto } from '$app/navigation';
 	import { onMount, tick } from 'svelte';
 	import { auth } from '$lib/auth';
+	import { role, setUnsavedWork } from '$lib/role';
 	import {
 		acceptValidationGroup,
 		compareValidationGroupCandidate,
@@ -32,11 +33,23 @@
 		ValidationRelatedOccurrence,
 		ValidationWorkflow
 	} from '$lib/api/types';
-	import { formatDate } from '$lib/i18n/format';
-	import { userError } from '$lib/i18n/errors';
+	import { formatDate, formatNumber } from '$lib/i18n/format';
+	import { ApiClientError, userError } from '$lib/i18n/errors';
 	import * as m from '$lib/paraglide/messages.js';
+	import StatusMessage from '$lib/components/StatusMessage.svelte';
+	import LoadingNotice from '$lib/components/LoadingNotice.svelte';
 
 	type GuidedPhase = Exclude<ValidationPhase, 'abstention' | 'data_gap'>;
+
+	// Implementation details (algorithm and evidence versions, technical rows, raw backend messages) are
+	// reserved for administrators; validators see task-oriented wording.
+	let isAdmin = $derived($role.view === 'administrador');
+	// The review summary can take a while to compute. After this long the skeleton gains a calm note, so a slow
+	// answer is not mistaken for a page that stopped working.
+	const SLOW_AFTER_MS = 15000;
+	let slow = $state(false);
+	// A failed load of the review (summary or next group): shown alone with a retry, never as an empty queue.
+	let loadError = $state('');
 
 	let workflow = $state<ValidationWorkflow | null>(null);
 	let preparation = $state<ValidationPreparation | null>(null);
@@ -71,10 +84,14 @@
 	let occurrenceTotal = $state(0);
 	let occurrencesLoading = $state(false);
 	let occurrenceLoadSequence = 0;
+	const OCCURRENCE_PAGE = 100;
+	let moreOccurrences = $derived(group?.decision_scope === 'group' && occurrenceItems.length < occurrenceTotal);
 	let caseHeading = $state<HTMLElement>();
 	let cancelDialogButton = $state<HTMLButtonElement>();
 	let loadSequence = 0;
 	let searchSequence = 0;
+	// Each comparison request; a response is applied only to the same group, phase and queue it was asked for.
+	let compareSequence = 0;
 	let undoTimer: ReturnType<typeof setTimeout> | undefined;
 	let preparationTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -108,11 +125,29 @@
 		truncated_byline_marker: m.validation_risk_truncated()
 	};
 
+	/**
+	 * Readable labels for a group's risk flags, without repeats. Administrators see an unknown flag's code so it
+	 * can be added to the catalogue; validators see a translated generic label, never the raw code.
+	 */
+	function riskBadges(flags: readonly string[]): string[] {
+		return [...new Set(flags.map((flag) => riskLabels[flag] ?? (isAdmin ? flag : m.validation_risk_other())))];
+	}
+
 	let entry = $derived(group?.representative_entry ?? null);
 	let selectedPhase = $derived(
 		workflow?.phases.find((phase) => phase.phase === viewedPhase) ?? null
 	);
-	let isFuturePreview = $derived(Boolean(selectedPhase && !selectedPhase.can_decide));
+	// Decisions are refused while the run has not passed its integrity audit or its canonical preflight is not ready.
+	let decisionsBlocked = $derived(Boolean(workflow && (!workflow.decision_safe || workflow.preflight?.ready === false)));
+	// No step left to decide and authorships still waiting for their automatic evidence.
+	let waitingEvidence = $derived(Boolean(workflow && !workflow.current_phase && workflow.pending_evidence_occurrences > 0));
+	// One dominant state: while paused, no phase is shown as finished and no step is offered to return to.
+	let reviewPaused = $derived(Boolean(workflow && !workflow.complete && (decisionsBlocked || waitingEvidence)));
+	// A later phase seen before its turn; only meaningful when decisions are open and a current step exists.
+	let isFuturePreview = $derived(
+		Boolean(selectedPhase && !selectedPhase.can_decide && !decisionsBlocked && workflow?.current_phase && workflow.current_phase !== selectedPhase.phase)
+	);
+	let canGoToCurrent = $derived(Boolean(!decisionsBlocked && workflow?.current_phase && workflow.current_phase !== viewedPhase));
 	let question = $derived.by(() => {
 		if (!group) return '';
 		if (group.phase === 'quick_confirmation') {
@@ -143,6 +178,14 @@
 		return m.validation_question_institutional({ signature: group.display_signature });
 	});
 
+	// A note being written or a decision being confirmed is unsaved work: a project chosen in another tab is then
+	// offered instead of applied (see $lib/role).
+	const unsavedOwner = {};
+	$effect(() => {
+		setUnsavedWork(unsavedOwner, note.trim() !== '' || confirmGroupOpen || confirmExternalOpen || deciding);
+		return () => setUnsavedWork(unsavedOwner, false);
+	});
+
 	onMount(() => {
 		if (!$auth) {
 			goto('/login');
@@ -158,6 +201,7 @@
 		return () => {
 			loadSequence += 1;
 			searchSequence += 1;
+			compareSequence += 1;
 			if (undoTimer) clearTimeout(undoTimer);
 			if (preparationTimer) clearTimeout(preparationTimer);
 		};
@@ -187,7 +231,8 @@
 	}
 
 	async function startWorkflowPreparation() {
-		if (preparingWorkflow || unresolvedDuplicateCount > 0) return;
+		// Rebuilding the review is reserved for administrators (the API answers 403 to validators).
+		if (!isAdmin || preparingWorkflow || unresolvedDuplicateCount > 0) return;
 		preparingWorkflow = true;
 		error = '';
 		try {
@@ -200,10 +245,20 @@
 		}
 	}
 
+	$effect(() => {
+		if (!loading) {
+			slow = false;
+			return;
+		}
+		const timer = setTimeout(() => (slow = true), SLOW_AFTER_MS);
+		return () => clearTimeout(timer);
+	});
+
 	async function loadWorkflow(preferredPhase?: GuidedPhase | null) {
 		const sequence = ++loadSequence;
 		loading = true;
 		error = '';
+		loadError = '';
 		try {
 			const nextWorkflow = await getValidationWorkflow();
 			if (sequence !== loadSequence) return;
@@ -218,13 +273,13 @@
 			await loadGroup(availablePhase, queueStatus, sequence);
 		} catch (value) {
 			if (sequence === loadSequence) {
-				if (value instanceof Error && value.message === 'There is no active expert-review run.') {
+				if (isNoActiveRun(value)) {
 					workflow = null;
 					group = null;
 					error = '';
 					await loadPreparationState();
 				} else {
-					error = apiMessage(value, m.validation_load_error());
+					loadError = apiMessage(value, m.validation_load_error());
 					group = null;
 				}
 			}
@@ -233,17 +288,27 @@
 		}
 	}
 
+	/** The API reports "no review run yet" with a stable code; the English sentence is a legacy fallback. */
+	function isNoActiveRun(value: unknown): boolean {
+		if (value instanceof ApiClientError && value.code === 'validation.no_active_run') return true;
+		return value instanceof Error && value.message === 'There is no active expert-review run.';
+	}
+
 	async function loadGroup(
 		phase: GuidedPhase | null = viewedPhase,
 		status: 'pending' | 'deferred' = queueStatus,
 		sequence = ++loadSequence
 	) {
+		// A comparison still running belongs to the group being replaced.
+		compareSequence += 1;
+		comparingAuthorId = null;
 		if (!phase) {
 			group = null;
 			return;
 		}
 		loading = true;
 		error = '';
+		loadError = '';
 		try {
 			const nextGroup = await getNextValidationGroup({ phase, status });
 			if (sequence !== loadSequence || phase !== viewedPhase || status !== queueStatus) return;
@@ -253,7 +318,8 @@
 			caseHeading?.focus();
 		} catch (value) {
 			if (sequence === loadSequence) {
-				error = apiMessage(value, 'No fue posible cargar el siguiente grupo.');
+				loadError = apiMessage(value, m.validation_group_load_error());
+				group = null;
 			}
 		} finally {
 			if (sequence === loadSequence) loading = false;
@@ -438,16 +504,26 @@
 
 	async function compareAuthor(author: Author) {
 		if (!group || comparingAuthorId !== null || !group.can_decide) return;
+		// The context the comparison was asked for: a response (or its error) arriving after the reader changed
+		// group, phase or queue is discarded so a previous group never reappears under the new selection.
+		const sequence = ++compareSequence;
+		const groupId = group.id;
+		const phase = viewedPhase;
+		const status = queueStatus;
+		const stillCurrent = () =>
+			sequence === compareSequence && group?.id === groupId && viewedPhase === phase && queueStatus === status;
 		comparingAuthorId = author.id;
 		error = '';
 		try {
-			group = await compareValidationGroupCandidate(group.id, author.id);
+			const compared = await compareValidationGroupCandidate(groupId, author.id);
+			if (!stillCurrent() || compared.id !== groupId) return;
+			group = compared;
 			searchResults = searchResults.filter((item) => item.id !== author.id);
 			notice = m.validation_compared_notice({ name: author.canonical_name });
 		} catch (value) {
-			error = apiMessage(value, m.validation_compare_error());
+			if (stillCurrent()) error = apiMessage(value, m.validation_compare_error());
 		} finally {
-			comparingAuthorId = null;
+			if (sequence === compareSequence) comparingAuthorId = null;
 		}
 	}
 
@@ -471,16 +547,25 @@
 				occurrenceTotal = result.total;
 				return;
 			}
-			const result = await getValidationGroupOccurrences(activeGroupId, { limit: 100, offset: 0 });
-			if (sequence !== occurrenceLoadSequence || group?.id !== activeGroupId) return;
-			occurrenceItems = result.items.map((item) => ({
-				group_id: activeGroupId,
-				status: group?.status ?? 'pending',
-				phase: group?.phase ?? 'identity_resolution',
-				is_current: true,
-				entry: item
-			}));
+			// Each block continues where the previous one ended; a response for another group or an older
+			// request is discarded.
+			const offset = occurrenceItems.length;
+			const result = await getValidationGroupOccurrences(activeGroupId, { limit: OCCURRENCE_PAGE, offset });
+			if (sequence !== occurrenceLoadSequence || group?.id !== activeGroupId || occurrenceItems.length !== offset) return;
+			const seen = new Set(occurrenceItems.map((item) => item.entry.id));
+			const added = result.items
+				.filter((item) => !seen.has(item.id))
+				.map((item) => ({
+					group_id: activeGroupId,
+					status: group?.status ?? 'pending',
+					phase: group?.phase ?? 'identity_resolution',
+					is_current: true,
+					entry: item
+				}));
+			occurrenceItems = [...occurrenceItems, ...added];
 			occurrenceTotal = result.total;
+			// Stop offering more when the API returns nothing new (the total may have changed meanwhile).
+			if (!added.length) occurrenceTotal = occurrenceItems.length;
 		} catch (value) {
 			if (sequence === occurrenceLoadSequence) {
 				error = apiMessage(value, m.validation_occurrences_error());
@@ -510,7 +595,7 @@
 	}
 
 	async function refreshDerivedData() {
-		if (refreshing) return;
+		if (!isAdmin || refreshing) return;
 		refreshing = true;
 		error = '';
 		try {
@@ -629,6 +714,7 @@
 </script>
 
 <svelte:window onkeydown={onKeydown} />
+<svelte:head><title>{m.validation_title()} · AcademicNetwork</title></svelte:head>
 
 
 <div class="app-page max-w-[1500px]">
@@ -639,26 +725,29 @@
 				<p class="page-description">{m.validation_help()}</p>
 			</div>
 			<div class="flex flex-wrap gap-3 text-sm">
-				<a href="/validation/gold" class="font-medium text-amber-700 hover:underline">{m.validation_gold()}</a>
+				{#if $role.internalTools}<a href="/validation/gold" class="font-medium text-amber-700 hover:underline">{m.validation_gold()}</a>{/if}
 				<a href={workflow?.pending_evidence_occurrences ? '/validation/data-gaps' : '/validation/abstentions'} class="font-medium text-amber-700 hover:underline">
 					{m.validation_data_audit({ count: workflow ? workflow.abstention_groups + workflow.data_gap_groups : 0 })}
 				</a>
 				<a href="/validation/duplicates" class="font-medium text-indigo-700 hover:underline">{m.validation_duplicates()}</a>
 			</div>
 		</div>
-		{#if workflow}<p class="mt-2 text-xs text-gray-500">{workflow.algorithm_version} · evidencia {workflow.evidence_version}</p>{/if}
+		{#if workflow && isAdmin}<p class="mt-2 text-xs text-gray-500">{workflow.algorithm_version} · evidencia {workflow.evidence_version}</p>{/if}
 	</header>
 
 	{#if workflow}
-		{#if !workflow.decision_safe}
+		{#if reviewPaused || decisionsBlocked}
 			<div role="status" class="notice-warning">
-				<p class="font-semibold">{m.validation_maintenance()}</p>
-				<p class="mt-1">{m.validation_maintenance_help()}</p>
+				<p class="font-semibold">{workflow.pending_evidence_occurrences > 0 ? m.validation_paused_evidence({ count: formatNumber(workflow.pending_evidence_occurrences) }) : m.validation_maintenance()}</p>
+				{#if decisionsBlocked}<p class="mt-1">{m.validation_maintenance_help()}</p>{/if}
+				{#if workflow.pending_evidence_occurrences > 0}
+					<p class="mt-1">{m.validation_acquisition_pending_help()}</p>
+					<a href="/validation/data-gaps" class="mt-2 inline-block font-medium underline">{m.validation_acquisition_view()}</a>
+				{/if}
 			</div>
-		{/if}
-		{#if workflow.pending_evidence_occurrences > 0}
+		{:else if workflow.pending_evidence_occurrences > 0}
 			<div role="status" class="notice-warning">
-				<p class="font-semibold">{m.validation_acquisition_pending({ count: workflow.pending_evidence_occurrences })}</p>
+				<p class="font-semibold">{m.validation_acquisition_pending({ count: formatNumber(workflow.pending_evidence_occurrences) })}</p>
 				<p class="mt-1">{m.validation_acquisition_pending_help()}</p>
 				<a href="/validation/data-gaps" class="mt-2 inline-block font-medium underline">{m.validation_acquisition_view()}</a>
 			</div>
@@ -681,8 +770,8 @@
 					class="relative border-l-2 p-4 text-left {viewedPhase === phase.phase ? 'border-indigo-600 bg-indigo-50/60' : 'border-transparent hover:bg-gray-50'}"
 				>
 					<div class="flex items-start gap-3">
-						<span class="flex h-7 w-7 shrink-0 items-center justify-center text-sm font-semibold {phase.pending_groups === 0 ? 'text-emerald-700' : phase.is_current ? 'text-indigo-700' : 'text-gray-500'}">
-							{phase.pending_groups === 0 ? '✓' : phase.order}
+						<span class="flex h-7 w-7 shrink-0 items-center justify-center text-sm font-semibold {phase.pending_groups === 0 && !reviewPaused ? 'text-emerald-700' : phase.is_current && !reviewPaused ? 'text-indigo-700' : 'text-gray-500'}">
+							{phase.pending_groups === 0 && !reviewPaused ? '✓' : phase.order}
 						</span>
 						<div class="min-w-0">
 							<div class="font-semibold text-gray-900">{phase.label}</div>
@@ -696,10 +785,12 @@
 									{m.validation_pending_groups({ groups: phase.pending_groups, occurrences: phase.pending_occurrences })}
 								{/if}
 							</div>
-							<div class="mt-1 hidden text-[11px] text-gray-400 sm:block" title={workflow.counter_definitions.technical_row}>
-								{m.validation_technical_rows({ rows: phase.pending_technical_rows, processed: phase.accepted_occurrences + phase.system_external_occurrences })}
-							</div>
-							{#if !workflow.decision_safe && phase.pending_groups}
+							{#if isAdmin}
+									<div class="mt-1 hidden text-[11px] text-gray-400 sm:block" title={workflow.counter_definitions.technical_row}>
+										{m.validation_technical_rows({ rows: phase.pending_technical_rows, processed: phase.accepted_occurrences + phase.system_external_occurrences })}
+									</div>
+								{/if}
+							{#if decisionsBlocked && phase.pending_groups}
 								<div class="mt-1 text-xs font-medium text-amber-700">{m.validation_read_only()}</div>
 							{:else if !phase.can_decide && phase.pending_groups}
 								<div class="mt-1 hidden text-xs font-medium text-gray-500 sm:block">{m.validation_preview()}</div>
@@ -747,18 +838,22 @@
 				<p class="font-semibold">{m.validation_preview_title()}</p>
 				<p class="mt-1">{m.validation_preview_help()}</p>
 			</div>
-			{#if workflow?.current_phase}
-				<button onclick={() => void choosePhase(workflow!.current_phase!)} class="rounded-lg bg-sky-700 px-4 py-2 font-semibold text-white hover:bg-sky-800">{m.validation_back_current()}</button>
-			{/if}
+			<button onclick={() => void choosePhase(workflow!.current_phase!)} class="rounded-lg bg-sky-700 px-4 py-2 font-semibold text-white hover:bg-sky-800">{m.validation_back_current()}</button>
 		</div>
 	{/if}
 
 	{#if loading}
-		<div class="surface animate-pulse p-8">
-			<div class="h-7 w-2/5 rounded bg-gray-200"></div>
-			<div class="mt-6 h-28 rounded bg-gray-100"></div>
-			<div class="mt-5 grid gap-4 md:grid-cols-2"><div class="h-64 rounded bg-gray-100"></div><div class="h-64 rounded bg-gray-100"></div></div>
+		<div class="space-y-3" aria-busy="true">
+			<LoadingNotice />
+			{#if slow}<p class="notice-neutral" role="status">{m.validation_slow()}</p>{/if}
+			<div class="surface animate-pulse p-8" aria-hidden="true">
+				<div class="h-7 w-2/5 rounded bg-gray-200"></div>
+				<div class="mt-6 h-28 rounded bg-gray-100"></div>
+				<div class="mt-5 grid gap-4 md:grid-cols-2"><div class="h-64 rounded bg-gray-100"></div><div class="h-64 rounded bg-gray-100"></div></div>
+			</div>
 		</div>
+	{:else if loadError}
+		<StatusMessage message={loadError} onretry={() => void loadWorkflow(viewedPhase)} />
 	{:else if group && entry}
 		<section class="surface" aria-labelledby="case-heading" aria-busy={deciding}>
 			<div class="border-b border-gray-200 px-6 py-5">
@@ -777,7 +872,7 @@
 				{#if group.phase === 'external_audit' || group.risk_flags.length}
 					<div class="mt-4 flex flex-wrap gap-2">
 						{#if group.is_external_sample}<span class="rounded-full bg-white px-3 py-1 text-xs font-semibold text-slate-700">{m.validation_low_risk()}</span>{/if}
-						{#each group.risk_flags as flag}<span class="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-800">{riskLabels[flag] ?? flag}</span>{/each}
+						{#each riskBadges(group.risk_flags) as label}<span class="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-800">{label}</span>{/each}
 					</div>
 				{/if}
 			</div>
@@ -865,6 +960,9 @@
 										</li>
 									{/each}
 								</ul>
+								{#if moreOccurrences}
+									<button onclick={() => void loadMoreOccurrences()} disabled={occurrencesLoading} class="btn-secondary mt-3 text-sm">{occurrencesLoading ? m.common_loading() : m.validation_load_more_occurrences()}</button>
+								{/if}
 							{/if}
 						</div>
 					{/if}
@@ -884,7 +982,7 @@
 											<div class="flex flex-wrap items-center gap-2">
 												<h4 class="font-bold text-gray-950">{candidate.canonical_name}</h4>
 										{#if candidate.id === group.proposed_author_id}<span class="rounded-full bg-indigo-100 px-2 py-0.5 text-xs font-semibold text-indigo-700">{m.validation_suggested()}</span>{/if}
-										{#if candidate.evidence.candidate?.ranker_suggestion}<span title={m.validation_ranker_suggestion_help()} class="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800">{m.validation_ranker_suggestion()}</span>{/if}
+										{#if candidate.evidence.candidate?.ranker_suggestion}<span title={isAdmin ? m.validation_ranker_suggestion_help() : m.validation_auto_suggestion_help()} class="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800">{isAdmin ? m.validation_ranker_suggestion() : m.validation_auto_suggestion()}</span>{/if}
 											</div>
 											{#if candidate.affiliation}<p class="mt-1 text-sm text-gray-600">{candidate.affiliation}</p>{/if}
 									<div class="mt-2 flex gap-3 text-xs"><a href={`/authors/${candidate.id}`} target="_blank" rel="noreferrer" class="font-semibold text-indigo-700 hover:underline">{m.validation_profile()}</a>{#if candidate.profile_url}<a href={candidate.profile_url} target="_blank" rel="noreferrer" class="text-gray-600 hover:underline">Scholar</a>{/if}</div>
@@ -940,7 +1038,11 @@
 										</div>
 									{/if}
 
-									{#each candidate.evidence.warnings ?? [] as warning}<p class="mt-4 rounded-lg bg-amber-50 p-2 text-xs font-medium text-amber-800">{warning.message}</p>{/each}
+									{#if isAdmin}
+										{#each candidate.evidence.warnings ?? [] as warning}<p class="mt-4 rounded-lg bg-amber-50 p-2 text-xs font-medium text-amber-800">{warning.message}</p>{/each}
+									{:else if candidate.evidence.warnings?.length}
+										<p class="mt-4 rounded-lg bg-amber-50 p-2 text-xs font-medium text-amber-800">{m.validation_warning_generic()}</p>
+									{/if}
 
 									<div class="mt-auto pt-5">
 										<button onclick={() => requestCandidateDecision(candidate)} disabled={deciding || !group.can_decide || candidate.evidence_status !== 'complete'} aria-keyshortcuts={index < 9 ? `${index + 1}` : undefined} class="w-full rounded-lg bg-indigo-600 px-4 py-3 text-sm font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40">
@@ -949,7 +1051,7 @@
 										{#if group.alias_eligibility[candidate.id]?.eligible}
 											<p class="mt-2 text-center text-xs text-gray-500">{group.decision_scope === 'occurrence' ? m.validation_occurrence_no_alias() : m.validation_alias_option()}</p>
 										{:else if group.alias_eligibility[candidate.id]?.reason}
-											<p class="mt-2 text-center text-xs text-gray-500">{m.validation_no_alias({ reason: group.alias_eligibility[candidate.id].reason ?? '' })}</p>
+											<p class="mt-2 text-center text-xs text-gray-500">{isAdmin ? m.validation_no_alias({ reason: group.alias_eligibility[candidate.id].reason ?? '' }) : m.validation_no_alias_generic()}</p>
 										{/if}
 									</div>
 								</article>
@@ -1015,31 +1117,43 @@
 					<div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-indigo-100 text-2xl text-indigo-700">2</div>
 					<h2 class="mt-4 text-center text-xl font-bold text-gray-900">{m.validation_ready_new()}</h2>
 					<p class="mx-auto mt-2 max-w-2xl text-center text-sm text-gray-600">{m.validation_ready_new_help()}</p>
-					{#if preparation?.status === 'error' && preparation.error_message}<p class="mx-auto mt-4 max-w-2xl rounded-lg bg-red-50 p-3 text-sm text-red-700">{preparation.error_message}</p>{/if}
+					{#if preparation?.status === 'error'}<p class="mx-auto mt-4 max-w-2xl rounded-lg bg-gray-50 p-3 text-sm text-gray-700">{isAdmin && preparation.error_message ? preparation.error_message : m.validation_preparation_error_generic()}</p>{/if}
+					{#if isAdmin}
 					<div class="mt-5 text-center"><button onclick={() => void startWorkflowPreparation()} disabled={preparingWorkflow} class="rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50">{preparingWorkflow ? m.project_starting() : m.validation_prepare_new()}</button></div>
+					{:else}
+					<p class="mt-5 text-center text-sm text-gray-600">{m.validation_prepare_admin_only()}</p>
+					{/if}
 				{/if}
 			</section>
 		{:else}
 		<section class="empty-state px-6">
-			<h2 class="text-xl font-bold text-gray-900">{queueStatus === 'deferred' ? m.validation_no_deferred() : m.validation_up_to_date()}</h2>
+			<h2 class="text-xl font-bold text-gray-900">{queueStatus === 'deferred' ? m.validation_no_deferred() : workflow?.complete ? m.validation_complete_title() : reviewPaused ? m.validation_no_cases() : m.validation_up_to_date()}</h2>
 			<p class="mx-auto mt-2 max-w-lg text-sm text-gray-600">
-				{#if workflow?.pending_evidence_occurrences}
-					{m.validation_acquisition_pending_help()}
+				{#if reviewPaused}
+					{m.validation_no_cases_help()}
 				{:else if workflow?.complete}
 					{m.validation_complete_help()}
-				{:else if workflow?.current_phase && workflow.current_phase !== viewedPhase}
+				{:else if canGoToCurrent}
 					{m.validation_continue_current()}
 				{:else}
 					{m.validation_continue_next()}
 				{/if}
 			</p>
-			{#if workflow?.current_phase && workflow.current_phase !== viewedPhase}
+			{#if canGoToCurrent}
 				<button onclick={() => void choosePhase(workflow!.current_phase!)} class="mt-5 rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">{m.validation_go_current()}</button>
 			{:else if workflow?.complete}
 				{#if workflow.algorithm_version === 'product-e6-haiku-v1'}
-					<a href={workflow.project_id ? `/projects/${workflow.project_id}` : '/projects'} class="btn-primary mt-5 inline-block">{m.validation_acquisition_project()}</a>
+					{#if isAdmin}
+						<a href={workflow.project_id ? `/projects/${workflow.project_id}` : '/projects'} class="btn-primary mt-5 inline-block">{m.validation_acquisition_project()}</a>
+					{:else}
+						<p class="mt-5 text-sm text-gray-600">{m.validation_complete_validator()}</p>
+					{/if}
 				{:else}
+					{#if isAdmin}
 					<button onclick={refreshDerivedData} disabled={refreshing || !!lastDecision} class="mt-5 rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-40">{refreshing ? m.validation_updating() : m.validation_update_derived()}</button>
+					{:else}
+					<p class="mt-5 text-sm text-gray-600">{m.validation_complete_validator()}</p>
+					{/if}
 				{/if}
 			{/if}
 		</section>

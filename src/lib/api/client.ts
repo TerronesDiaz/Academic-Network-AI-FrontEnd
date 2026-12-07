@@ -1,5 +1,5 @@
 import { browser } from '$app/environment';
-import { auth } from '$lib/auth';
+import { auth, sessionEpoch } from '$lib/auth';
 import { ApiClientError, type MessageParams } from '$lib/i18n/errors';
 import type {
 	TokenResponse,
@@ -54,7 +54,11 @@ import type {
 	ProductWorkflow,
 	ProductQuality,
 	InstitutionSearchResponse,
-	InstitutionBootstrap
+	InstitutionBootstrap,
+	ClientProfile,
+	ClientSummary,
+	ClientPublication,
+	ClientAttentionSummary
 } from './types';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -94,14 +98,21 @@ function clearTokensAndLogout() {
 	if (!browser) return;
 	localStorage.removeItem('access_token');
 	localStorage.removeItem('refresh_token');
-	localStorage.removeItem('active_project_id');
+	localStorage.removeItem(ACTIVE_PROJECT_KEY);
+	resetActiveProject();
 	auth.logout();
+}
+
+/** A response that belongs to a session replaced meanwhile (in this tab or another one) is never shown. */
+function staleSession(epoch: number): ApiClientError | null {
+	return epoch === sessionEpoch() ? null : new ApiClientError(0, 'auth.session_changed');
 }
 
 async function request<T>(
 	path: string,
 	options: RequestInit = {},
-	retry = true
+	retry = true,
+	epoch = sessionEpoch()
 ): Promise<T> {
 	const token = getToken();
 	const headers: Record<string, string> = {
@@ -110,22 +121,28 @@ async function request<T>(
 	if (token) {
 		headers['Authorization'] = `Bearer ${token}`;
 	}
-	const activeProject = browser ? localStorage.getItem('active_project_id') : null;
+	// The tab's own institutional scope: the same value the header shows (see getActiveProject).
+	const activeProject = getActiveProject();
 	if (activeProject) headers['X-Project-ID'] = activeProject;
 	if (!(options.body instanceof FormData)) {
 		headers['Content-Type'] = headers['Content-Type'] ?? 'application/json';
 	}
 
 	const res = await fetch(`${API_BASE}${path}`, { ...options, headers, credentials: 'include' });
+	const stale = staleSession(epoch);
+	if (stale) throw stale;
 
 	if (res.status === 401 && browser) {
 		if (retry) {
-			const refreshed = await refreshToken();
+			const refreshed = await refreshToken(epoch);
+			const staleAfterRefresh = staleSession(epoch);
+			if (staleAfterRefresh) throw staleAfterRefresh;
 			if (refreshed) {
-				return request<T>(path, options, false);
+				return request<T>(path, options, false, epoch);
 			}
 		}
-		clearTokensAndLogout();
+		// Only the session that made the request is closed; a newer one (another account) is left alone.
+		if (!staleSession(epoch)) clearTokensAndLogout();
 		throw new ApiClientError(401, 'auth.authentication_required');
 	}
 
@@ -155,10 +172,13 @@ async function request<T>(
 		throw new ApiClientError(res.status, code, params, technicalDetail || res.statusText);
 	}
 
-	return res.json();
+	const data = (await res.json()) as T;
+	const staleAfterBody = staleSession(epoch);
+	if (staleAfterBody) throw staleAfterBody;
+	return data;
 }
 
-async function refreshToken(): Promise<boolean> {
+async function refreshToken(epoch: number): Promise<boolean> {
 	const refresh = browser ? localStorage.getItem('refresh_token') : null;
 	if (!refresh) return false;
 
@@ -170,6 +190,8 @@ async function refreshToken(): Promise<boolean> {
 		});
 		if (!res.ok) return false;
 		const data: TokenResponse = await res.json();
+		// The session changed while refreshing: storing these tokens would bring the previous account back.
+		if (epoch !== sessionEpoch()) return false;
 		setTokens(data.access_token, data.refresh_token);
 		return true;
 	} catch {
@@ -214,10 +236,61 @@ export function isAuthenticated(): boolean {
 	return !!getToken();
 }
 
+// ── Institutional scope of this tab ─────────────────────────────────────────
+//
+// Every request carries the project this tab is working on. The value lives in this tab's memory (mirrored in
+// sessionStorage so a reload keeps it) and is the same one the header shows; another tab cannot change it
+// behind the page's back. localStorage only remembers the last choice so that a new tab starts from it, and
+// its `storage` event lets the role store adopt a choice made in another tab (see $lib/role).
+
+export const ACTIVE_PROJECT_KEY = 'active_project_id';
+// undefined: not read yet in this tab.
+let tabProject: string | null | undefined;
+
+function readStored(storage: Storage): string | null {
+	try {
+		return storage.getItem(ACTIVE_PROJECT_KEY) || null;
+	} catch {
+		return null;
+	}
+}
+
+function writeStored(storage: Storage, projectId: string | null) {
+	try {
+		if (projectId) storage.setItem(ACTIVE_PROJECT_KEY, projectId);
+		else storage.removeItem(ACTIVE_PROJECT_KEY);
+	} catch {
+		// Storage can be unavailable (private mode, blocked site data); the in-memory value still applies.
+	}
+}
+
+/** The project this tab works on: its own choice, or on first use the last choice made in any tab. */
+export function getActiveProject(): string | null {
+	if (!browser) return null;
+	if (tabProject === undefined) tabProject = readStored(sessionStorage) ?? readStored(localStorage);
+	return tabProject;
+}
+
+/** Makes a project this tab's scope and remembers it as the starting point for new tabs. */
 export function setActiveProject(projectId: string | null) {
 	if (!browser) return;
-	if (projectId) localStorage.setItem('active_project_id', projectId);
-	else localStorage.removeItem('active_project_id');
+	tabProject = projectId;
+	writeStored(sessionStorage, projectId);
+	writeStored(localStorage, projectId);
+}
+
+/** Adopts, for this tab only, a project chosen in another tab (localStorage already holds it). */
+export function adoptActiveProject(projectId: string) {
+	if (!browser) return;
+	tabProject = projectId;
+	writeStored(sessionStorage, projectId);
+}
+
+/** Forgets this tab's scope (on logout); the next read starts again from the stored choice. */
+export function resetActiveProject() {
+	if (!browser) return;
+	tabProject = undefined;
+	writeStored(sessionStorage, null);
 }
 
 // ── Commercial product workflow ─────────────────────────────────────────────
@@ -362,6 +435,8 @@ export async function listAuthors(params?: {
 	source?: string;
 	sort?: string;
 	active_only?: boolean;
+	/** Only the researcher universe of the simplified views (active, non-merged, with publications). */
+	with_publications?: boolean;
 	limit?: number;
 	offset?: number;
 }): Promise<PaginatedAuthors> {
@@ -370,6 +445,7 @@ export async function listAuthors(params?: {
 	if (params?.source) qs.set('source', params.source);
 	if (params?.sort) qs.set('sort', params.sort);
 	if (params?.active_only) qs.set('active_only', 'true');
+	if (params?.with_publications) qs.set('with_publications', 'true');
 	if (params?.limit) qs.set('limit', String(params.limit));
 	if (params?.offset) qs.set('offset', String(params.offset));
 	return request<PaginatedAuthors>(`/authors?${qs.toString()}`);
@@ -429,8 +505,9 @@ export async function getPublication(publicationId: number) {
 
 // ── Network ──────────────────────────────────────────────────────────────────
 
-export async function getNetwork(): Promise<NetworkData> {
-	return request<NetworkData>('/network');
+/** `withPublications`: only the researcher universe of the simplified views and the collaborations among them. */
+export async function getNetwork(params?: { withPublications?: boolean }): Promise<NetworkData> {
+	return request<NetworkData>(params?.withPublications ? '/network?with_publications=true' : '/network');
 }
 
 export async function getNetworkStats(): Promise<NetworkStats> {
@@ -1014,7 +1091,7 @@ export async function downloadBenchmarkPilot(studyId: string): Promise<void> {
 	const token = getToken();
 	const headers: Record<string, string> = {};
 	if (token) headers.Authorization = `Bearer ${token}`;
-	const project = browser ? localStorage.getItem('active_project_id') : null;
+	const project = getActiveProject();
 	if (project) headers['X-Project-ID'] = project;
 	const response = await fetch(`${API_BASE}/validation/gold/pilots/${studyId}/export.zip`, {
 		headers,
@@ -1075,7 +1152,7 @@ export async function downloadBenchmarkArtifact(
 	const token = getToken();
 	const headers: Record<string, string> = {};
 	if (token) headers.Authorization = `Bearer ${token}`;
-	const project = browser ? localStorage.getItem('active_project_id') : null;
+	const project = getActiveProject();
 	if (project) headers['X-Project-ID'] = project;
 	const response = await fetch(
 		`${API_BASE}/validation/gold/pilots/${studyId}/benchmark/runs/${encodeURIComponent(runId)}/artifacts/${artifact}`,
@@ -1112,4 +1189,22 @@ export function getDimensionsEvidence(publicationId: number) {
 
 export function acquireDimensionsEvidence(publicationId: number, refresh = false) {
 	return request<DimensionsEvidenceResponse>(`/publications/${publicationId}/dimensions?refresh=${refresh}`, { method: 'POST' });
+}
+
+// ── Client view ──────────────────────────────────────────────────────────────
+
+export function getClientProfile(): Promise<ClientProfile> {
+	return request<ClientProfile>('/cliente/perfil');
+}
+
+export function getClientSummary(): Promise<ClientSummary> {
+	return request<ClientSummary>('/cliente/resumen');
+}
+
+export function getClientPublication(publicationId: number): Promise<ClientPublication> {
+	return request<ClientPublication>(`/cliente/publicaciones/${publicationId}`);
+}
+
+export function getClientAuthorAttention(authorId: number): Promise<ClientAttentionSummary> {
+	return request<ClientAttentionSummary>(`/cliente/investigadores/${authorId}/atencion`);
 }

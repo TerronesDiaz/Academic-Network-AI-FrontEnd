@@ -182,6 +182,8 @@ export interface Author {
 	created_at: string;
 	updated_at: string;
 	latest_indicators?: Record<string, unknown> | null;
+	/** Unique works in the latest indicator snapshot: the count the rankings show (null outside the snapshot). */
+	canonical_publications?: number | null;
 	scholar_metrics?: ScholarMetrics | null;
 	openalex_metrics?: OpenAlexMetrics | null;
 }
@@ -290,6 +292,11 @@ export interface NetworkStats {
 	density: number;
 	average_degree: number;
 	connected_components: number;
+	/** Researchers with at least one co-authorship (nodes of the edge graph). */
+	connected_researchers: number;
+	/** Groups of two or more researchers joined by co-authorships. */
+	collaboration_groups: number;
+	updated_at: string | null;
 }
 
 export interface IndicatorRow {
@@ -307,6 +314,9 @@ export interface PaginatedIndicators {
 
 export interface IndicatorSummary {
 	authors: number;
+	/** Distinct publications of the catalogue (each work once). */
+	distinct_publications: number;
+	/** Sum of per-researcher publications: a co-signed work counts once per researcher. */
 	total_publications: number;
 	total_citations: number;
 	total_citations_scholar: number;
@@ -719,6 +729,8 @@ export interface ValidationWorkflow {
 	audit_version: string | null;
 	decision_safe: boolean;
 	integrity_issues: Array<Record<string, unknown>>;
+	/** Canonical-graph preflight of the run; decisions stay closed while `ready` is false. */
+	preflight?: { ready?: boolean; version?: string; blockers?: Record<string, unknown> };
 	current_phase: Exclude<ValidationPhase, 'abstention' | 'data_gap'> | null;
 	complete: boolean;
 	phases: ValidationPhaseProgress[];
@@ -1337,4 +1349,96 @@ export interface GoldMetrics {
 	weighted_exact_accuracy: number | null;
 	prediction_coverage: number;
 	by_stratum: Record<string, { n: number; accuracy: number | null }>;
+}
+
+// ── Client view (/cliente/*) ────────────────────────────────────────────────
+
+export interface ClientProfile {
+	client_view: boolean;
+	/** 'administrador' sees everything, 'validador' the results plus expert review, 'cliente' only the results. */
+	vista: 'administrador' | 'validador' | 'cliente';
+	roles: string[];
+	display_name: string;
+	/** Whether the research-only tools (pipeline, evaluation, reference sample) exist in this installation. */
+	herramientas_internas?: boolean;
+}
+
+export interface ClientFeaturedPublication {
+	publicacion_id: number;
+	titulo: string | null;
+	anio?: number | null;
+	puntaje: number | null;
+	menciones: number | null;
+}
+
+export interface ClientAttentionSummary {
+	publicaciones_con_atencion: number;
+	menciones: number;
+	lectores_mendeley: number;
+	destacadas: ClientFeaturedPublication[];
+	recuperado_el: string | null;
+}
+
+export interface ClientTopResearcher {
+	id: number;
+	nombre: string;
+	publicaciones: number;
+	indice_h: number | null;
+	citas: number | null;
+}
+
+export interface ClientSummary {
+	investigadores: number;
+	publicaciones: number;
+	citas_scholar: number;
+	indice_h_mediano: number | null;
+	indice_h_promedio: number | null;
+	colaboraciones: number;
+	investigadores_conectados: number;
+	publicaciones_por_anio: { year: number; publications: number }[];
+	/** Current year: its bar is partial. */
+	anio_en_curso: number;
+	top_investigadores: ClientTopResearcher[];
+	atencion: ClientAttentionSummary;
+	indicadores_calculados_el: string | null;
+	scholar_recuperado_el: string | null;
+	colaboracion_actualizada_el: string | null;
+}
+
+export type ClientAuthorOrigin = 'perfil' | 'modelo' | 'ranker' | 'manual' | 'automatico';
+export type ClientConfidence = 'alta' | 'media' | 'baja';
+
+export interface ClientPublicationAuthor {
+	posicion: number | null;
+	nombre: string | null;
+	firma: string | null;
+	investigador_id: number | null;
+	identificado: boolean;
+	origen?: ClientAuthorOrigin;
+	confianza?: ClientConfidence | null;
+	respuesta_modelo?: string | null;
+	identificado_el?: string | null;
+}
+
+export interface ClientPublicationAttention {
+	status: string;
+	score: number | null;
+	posts: number | null;
+	accounts: number | null;
+	mendeley_readers: number | null;
+	captured_at: string | null;
+}
+
+export interface ClientPublication {
+	id: number;
+	titulo: string;
+	anio: number | null;
+	revista: string | null;
+	doi: string | null;
+	citas_scholar: number | null;
+	citas_openalex: number | null;
+	scholar_url: string | null;
+	recuperada_el: string | null;
+	autores: ClientPublicationAuthor[];
+	atencion: ClientPublicationAttention | null;
 }

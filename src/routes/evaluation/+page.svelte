@@ -2,6 +2,7 @@
 	import { browser } from '$app/environment';
 	import { goto } from '$app/navigation';
 	import { auth } from '$lib/auth';
+	import { role } from '$lib/role';
 	import { getEvaluation } from '$lib/api/client';
 	import type { EvaluationResult } from '$lib/api/types';
 	import * as m from '$lib/paraglide/messages.js';
@@ -35,8 +36,9 @@
 		}
 	}
 
+	// A commercial installation does not serve the evaluation (the API answers 404): nothing is requested.
 	$effect(() => {
-		if (browser && $auth) fetchData();
+		if (browser && $auth && $role.internalTools) fetchData();
 	});
 
 	function fmt4(v: number | string) {
@@ -54,10 +56,16 @@
 	};
 </script>
 
-<div class="app-page">
-	<header class="page-header"><div><p class="page-kicker">{m.evaluation_kicker()}</p><h1 class="page-heading">{m.evaluation_title()}</h1><p class="page-description">{m.evaluation_description()}</p></div><a href="/validation/gold" class="btn-link">{m.evaluation_open_gold()}</a></header>
+<svelte:head><title>{m.evaluation_title()} · AcademicNetwork</title></svelte:head>
 
-	{#if proxyMissing}
+<div class="app-page">
+	<header class="page-header"><div><p class="page-kicker">{m.evaluation_kicker()}</p><h1 class="page-heading">{m.evaluation_title()}</h1><p class="page-description">{m.evaluation_description()}</p></div>{#if $role.internalTools}<a href="/validation/gold" class="btn-link">{m.evaluation_open_gold()}</a>{/if}</header>
+
+	{#if !$role.internalTools}
+		<div class="empty-state">
+			<p class="text-base font-medium text-gray-700">{m.evaluation_unavailable()}</p>
+		</div>
+	{:else if proxyMissing}
 		<div class="empty-state">
 			<h2 class="text-lg font-semibold text-gray-900 mb-2">{m.evaluation_missing_title()}</h2>
 			<p class="text-sm text-gray-600 mb-4">
