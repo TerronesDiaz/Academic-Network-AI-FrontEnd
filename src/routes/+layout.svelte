@@ -7,6 +7,7 @@
 	import { logout as apiLogout } from '$lib/api/client';
 	import { onMount } from 'svelte';
 	import LanguageSelector from '$lib/components/LanguageSelector.svelte';
+	import { role, loadRole, retryRole, retryScope, chooseProject, dismissScopeNotice, applyPendingScope, unsavedWork, homeFor, isAllowedPath, CLIENT_HOME } from '$lib/role';
 	import * as m from '$lib/paraglide/messages.js';
 
 	let { children } = $props();
@@ -19,15 +20,57 @@
 		sessionReady = true;
 	});
 
+	let roleReady = $derived($role.status === 'ready');
+	let roleFailed = $derived($role.status === 'error');
+	let retryingRole = $state(false);
+	let clientView = $derived(roleReady && $role.clientView);
+	let blockedForClient = $derived(roleReady && !isAllowedPath($role, $page.url.pathname));
+	// Clients and validators only see results once the institutional scope is confirmed.
+	let scopeChoice = $derived(clientView && $role.scope === 'choose');
+	let scopeFailed = $derived(clientView && $role.scope === 'error');
+	// A cliente or validador without any valid project: no result page opens, only a neutral message.
+	let scopeUnassigned = $derived(clientView && $role.scope === 'unassigned');
+	let showPicker = $derived(clientView && $role.projects.length > 1 && ($role.scope === 'choose' || $role.scope === 'confirmed'));
+	let retryingScope = $state(false);
+
+	async function retryProjects() {
+		retryingScope = true;
+		try {
+			await retryScope();
+		} finally {
+			retryingScope = false;
+		}
+	}
+
+	function onProjectChange(event: Event) {
+		const value = (event.currentTarget as HTMLSelectElement).value;
+		if (value) chooseProject(value);
+	}
+
+	$effect(() => {
+		if (browser && sessionReady && $auth && $role.status === 'unknown') void loadRole();
+	});
+
 	$effect(() => {
 		if (!browser || !sessionReady) return;
 		const pathname = $page.url.pathname;
 		if (!$auth && pathname !== '/login') {
 			void goto('/login', { replaceState: true });
-		} else if ($auth && pathname === '/login') {
-			void goto('/projects', { replaceState: true });
+		} else if ($auth && roleReady && pathname === '/login') {
+			void goto(homeFor($role), { replaceState: true });
+		} else if ($auth && blockedForClient) {
+			void goto(homeFor($role), { replaceState: true });
 		}
 	});
+
+	async function retryProfile() {
+		retryingRole = true;
+		try {
+			await retryRole();
+		} finally {
+			retryingRole = false;
+		}
+	}
 
 	async function handleLogout() {
 		menuOpen = false;
@@ -40,14 +83,28 @@
 		menuBtn?.focus();
 	}
 
-	const navItems = [
+	const staffNav = [
 		{ href: '/projects', label: m.nav_projects() },
 		{ href: '/validation', label: m.nav_validation() },
 		{ href: '/authors', label: m.nav_authors() },
 		{ href: '/publications', label: m.nav_publications() },
 		{ href: '/network', label: m.nav_network() },
 		{ href: '/indicators', label: m.nav_indicators() },
+		{ href: CLIENT_HOME, label: m.nav_client_preview() },
 	];
+
+	const clientNav = [
+		{ href: CLIENT_HOME, label: m.nav_client_home() },
+		{ href: '/authors', label: m.nav_authors() },
+		{ href: '/publications', label: m.nav_client_publications() },
+		{ href: '/network', label: m.nav_client_network() },
+		{ href: '/indicators', label: m.nav_indicators() },
+	];
+
+	// Validators: the clear results pages plus the expert review.
+	const validatorNav = [clientNav[0], { href: '/validation', label: m.nav_validation() }, ...clientNav.slice(1)];
+
+	let navItems = $derived(!clientView ? staffNav : $role.view === 'validador' ? validatorNav : clientNav);
 
 	function isCurrent(href: string) {
 		return $page.url.pathname.startsWith(href);
@@ -58,7 +115,30 @@
 	<title>AcademicNetwork</title>
 </svelte:head>
 
-{#if !sessionReady && !loggedIn}
+{#if loggedIn && scopeUnassigned}
+	<!-- No institution assigned yet: nothing is loaded and no navigation is offered, only signing out. -->
+	<div class="min-h-screen grid place-items-center bg-gray-50 px-4">
+		<div class="max-w-md space-y-4 text-center" role="status">
+			<p class="text-base text-gray-800">{m.scope_unassigned()}</p>
+			<div class="flex flex-wrap items-center justify-center gap-3">
+				<button class="btn-secondary" onclick={handleLogout}>{m.nav_logout()}</button>
+				<LanguageSelector />
+			</div>
+		</div>
+	</div>
+{:else if loggedIn && roleFailed}
+	<!-- The profile could not be confirmed: keep every page hidden (fail closed) and offer a retry. -->
+	<div class="min-h-screen grid place-items-center bg-gray-50 px-4">
+		<div class="max-w-md space-y-4 text-center" role="alert">
+			<p class="text-base font-semibold text-gray-900">{m.role_load_error_title()}</p>
+			<p class="text-sm text-gray-600">{m.role_load_error_help()}</p>
+			<div class="flex justify-center gap-3">
+				<button class="btn-primary" onclick={retryProfile} disabled={retryingRole}>{retryingRole ? m.common_loading() : m.common_retry()}</button>
+				<button class="btn-secondary" onclick={handleLogout}>{m.nav_logout()}</button>
+			</div>
+		</div>
+	</div>
+{:else if (!sessionReady && !loggedIn) || (loggedIn && !roleReady)}
 	<div class="min-h-screen grid place-items-center bg-gray-50" role="status" aria-live="polite">
 		<p class="text-sm text-gray-500">{m.session_checking()}</p>
 	</div>
@@ -72,7 +152,25 @@
 			<div class="max-w-screen-2xl mx-auto px-4 sm:px-6 lg:px-8">
 				<div class="flex h-14 items-center justify-between gap-4">
 					<div class="flex items-center gap-2">
-						<a href="/" class="text-base font-semibold tracking-tight text-gray-950" aria-label={m.nav_home()}>AcademicNetwork</a>
+						<a href={clientView ? CLIENT_HOME : '/'} class="text-base font-semibold tracking-tight text-gray-950" aria-label={m.nav_home()}>AcademicNetwork</a>
+						{#if showPicker}
+							<!-- Several institutional projects: the reader chooses which one the results refer to. -->
+							<label class="hidden items-center border-l border-gray-200 pl-2 sm:flex">
+								<span class="sr-only">{m.scope_picker_label()}</span>
+								<select class="max-w-[16rem] truncate rounded border border-gray-300 bg-white px-2 py-1 text-sm text-gray-700" value={$role.projectId} onchange={onProjectChange}>
+									{#if !$role.projectId}<option value="" disabled>{m.scope_picker_placeholder()}</option>{/if}
+									{#each $role.projects as project (project.id)}
+										<option value={project.id}>{project.name || project.id}</option>
+									{/each}
+								</select>
+							</label>
+						{:else if clientView && $role.projectName}
+							<!-- The institutional scope every result page refers to. -->
+							<span class="hidden max-w-[16rem] truncate border-l border-gray-200 pl-2 text-sm text-gray-500 sm:inline" title={m.nav_scope_label({ name: $role.projectName })}>
+								<span class="sr-only">{m.nav_scope_label({ name: $role.projectName })}</span>
+								<span aria-hidden="true">{$role.projectName}</span>
+							</span>
+						{/if}
 						<button
 							bind:this={menuBtn}
 							class="rounded p-2 text-gray-600 lg:hidden"
@@ -97,9 +195,27 @@
 						<button onclick={handleLogout} class="ml-3 text-sm text-gray-600 hover:text-gray-950 hover:underline">{m.nav_logout()}</button>
 					</div>
 				</div>
+				{#if clientView && $role.projectName}
+					<!-- Small screens: the institution stays visible on a second line; the selector lives in the menu. -->
+					<p class="-mt-2 truncate pb-2 text-xs text-gray-500 sm:hidden" title={m.nav_scope_label({ name: $role.projectName })}>
+						<span class="sr-only">{m.nav_scope_label({ name: $role.projectName })}</span>
+						<span aria-hidden="true">{$role.projectName}</span>
+					</p>
+				{/if}
 			</div>
 			{#if menuOpen}
 				<div class="space-y-1 border-t border-gray-200 px-4 py-3 lg:hidden" role="menu">
+					{#if showPicker}
+						<label class="block px-3 pb-2 text-xs text-gray-500 sm:hidden" role="none">
+							<span class="block pb-1">{m.scope_picker_label()}</span>
+							<select class="w-full rounded border border-gray-300 bg-white px-2 py-1 text-sm text-gray-700" value={$role.projectId} onchange={onProjectChange}>
+								{#if !$role.projectId}<option value="" disabled>{m.scope_picker_placeholder()}</option>{/if}
+								{#each $role.projects as project (project.id)}
+									<option value={project.id}>{project.name || project.id}</option>
+								{/each}
+							</select>
+						</label>
+					{/if}
 					{#each navItems as item}
 						<a
 							href={item.href}
@@ -115,7 +231,53 @@
 			{/if}
 		</nav>
 		<main id="main-content" class="mx-auto max-w-screen-2xl px-4 py-5 sm:px-6 lg:px-8" tabindex="-1">
-			{@render children()}
+			{#if $role.pendingScope && clientView && !blockedForClient}
+				<!-- A project was chosen in another tab during a review: this tab keeps its scope until the reader switches. -->
+				<div class="notice-warning mb-4 flex flex-wrap items-start justify-between gap-3" role="status">
+					<div class="space-y-1">
+						<p>{m.scope_pending_other_tab({ name: $role.pendingScope.name || $role.pendingScope.id, current: $role.projectName || $role.projectId })}</p>
+						{#if $unsavedWork}<p class="text-sm">{m.scope_pending_unsaved()}</p>{/if}
+					</div>
+					<button type="button" class="btn-secondary shrink-0" onclick={applyPendingScope}>{m.scope_pending_switch()}</button>
+				</div>
+			{/if}
+			{#if $role.scopeNotice && clientView && !blockedForClient}
+				<!-- The project was changed in another tab and this tab adopted it; each page reports its own loading. -->
+				<div class="notice-neutral mb-4 flex items-start justify-between gap-3" role="status">
+					<p>{m.scope_changed_other_tab({ name: $role.scopeNotice })}</p>
+					<button type="button" class="shrink-0 text-sm underline" onclick={dismissScopeNotice}>{m.common_close()}</button>
+				</div>
+			{/if}
+			{#if blockedForClient}
+				<p class="sr-only" role="status">{m.redirecting()}</p>
+			{:else if scopeFailed}
+				<!-- The project list could not be read: no result is loaded under an unconfirmed scope. -->
+				<div class="mx-auto max-w-md space-y-4 py-16 text-center" role="alert">
+					<p class="text-base font-semibold text-gray-900">{m.scope_error_title()}</p>
+					<p class="text-sm text-gray-600">{m.scope_error_help()}</p>
+					<button class="btn-primary" onclick={retryProjects} disabled={retryingScope}>{retryingScope ? m.common_loading() : m.common_retry()}</button>
+				</div>
+			{:else if scopeChoice}
+				<!-- Several projects and none chosen yet: nothing is loaded until the reader picks one. -->
+				<div class="mx-auto max-w-md space-y-4 py-16 text-center">
+					<h1 class="text-base font-semibold text-gray-900">{m.scope_choose_title()}</h1>
+					<p class="text-sm text-gray-600">{m.scope_choose_help()}</p>
+					<label class="block text-left text-sm text-gray-700">
+						<span class="font-medium">{m.scope_picker_label()}</span>
+						<select class="mt-1 w-full rounded border border-gray-300 bg-white px-3 py-2 text-sm" value="" onchange={onProjectChange}>
+							<option value="" disabled>{m.scope_picker_placeholder()}</option>
+							{#each $role.projects as project (project.id)}
+								<option value={project.id}>{project.name || project.id}</option>
+							{/each}
+						</select>
+					</label>
+				</div>
+			{:else}
+				<!-- Changing the project remounts the page so every result is read again under the new scope. -->
+				{#key $role.projectId}
+					{@render children()}
+				{/key}
+			{/if}
 		</main>
 	</div>
 {:else}

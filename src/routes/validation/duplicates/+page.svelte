@@ -6,11 +6,21 @@
 	import type { Author, AuthorMergeAudit, DuplicateReviewAuthor, DuplicateReviewEntry, DuplicateScorerMetrics } from '$lib/api/types';
 	import * as m from '$lib/paraglide/messages.js';
 	import { userError } from '$lib/i18n/errors';
+	import { role, setUnsavedWork } from '$lib/role';
+
+	// Scorer versions and batch identifiers are implementation details reserved for administrators.
+	let isAdmin = $derived($role.view === 'administrador');
 
 	let items = $state<DuplicateReviewEntry[]>([]);
 	let total = $state(0);
-	let loading = $state(true);
+	// Mutually exclusive states of the queue: loading, failed (with retry) or loaded. Only a successful load of
+	// both queues can show the queue as finished.
+	let loadState = $state<'loading' | 'error' | 'ready'>('loading');
+	let loadError = $state('');
+	// Only the latest load (queue and requested case captured when it started) may update the page.
+	let loadSeq = 0;
 	let saving = $state(false);
+	// Errors of actions (search, merge, review); load failures use loadError.
 	let error = $state('');
 	let note = $state('');
 	let status = $state<'pending' | 'deferred'>('pending');
@@ -29,6 +39,14 @@
 	let busyTitle = $state('');
 	let busyDetail = $state('');
 
+	// A note being written or a decision being saved is unsaved work: a project chosen in another tab is then
+	// offered instead of applied (see $lib/role).
+	const unsavedOwner = {};
+	$effect(() => {
+		setUnsavedWork(unsavedOwner, note.trim() !== '' || saving);
+		return () => setUnsavedWork(unsavedOwner, false);
+	});
+
 	onMount(() => {
 		if (!$auth) {
 			goto('/login');
@@ -42,53 +60,104 @@
 	});
 
 	async function load(advanceWhenComplete = false) {
-		loading = true;
-		error = '';
+		const seq = ++loadSeq;
+		const queue = status;
+		const requested = requestedDuplicateId;
+		const current = () => seq === loadSeq;
+		loadState = 'loading';
+		loadError = '';
 		try {
 			const [result, pending, deferred, audit, metrics] = await Promise.all([
-				listDuplicateReviews(status, requestedDuplicateId),
+				listDuplicateReviews(queue, requested),
 				listDuplicateReviews('pending'),
 				listDuplicateReviews('deferred'),
 				listAuthorMerges(),
-				getDuplicateGoldMetrics()
+				// Scorer precision against the Gold labels is evaluation material reserved for administrators.
+				isAdmin ? getDuplicateGoldMetrics() : Promise.resolve(null)
 			]);
+			if (!current()) return;
 			pendingTotal = pending.total;
 			deferredTotal = deferred.total;
-			if (advanceWhenComplete && pendingTotal === 0 && deferredTotal === 0) {
+			// Preparing the next review rebuilds data and is reserved for administrators (the API refuses it to
+			// validators); a validator who empties both queues simply sees that this step is finished.
+			if (advanceWhenComplete && isAdmin && pendingTotal === 0 && deferredTotal === 0) {
 				busyTitle = m.duplicates_preparing();
 				busyDetail = m.duplicates_preparing_help();
 				await prepareValidationWorkflow();
 				await goto('/validation');
 				return;
 			}
-			if (status === 'pending' && pendingTotal === 0 && deferredTotal > 0) {
+			if (queue === 'pending' && pendingTotal === 0 && deferredTotal > 0) {
 				status = 'deferred';
 				requestedDuplicateId = null;
 				items = deferred.items;
 				total = deferred.total;
 			} else {
-			items = result.items;
-			total = result.total;
+				items = result.items;
+				total = result.total;
 			}
 			merges = audit;
 			goldMetrics = metrics;
 			note = '';
-			if (items[0]) {
-				mergeAuthors = [items[0].author_a, items[0].author_b];
-				initialPairIds = mergeAuthors.map((author) => author.id);
-				canonicalAuthorId = null;
-				authorQuery = '';
-				searchResults = [];
-			}
+			mergeAuthors = items[0] ? [items[0].author_a, items[0].author_b] : [];
+			initialPairIds = mergeAuthors.map((author) => author.id);
+			canonicalAuthorId = null;
+			authorQuery = '';
+			searchResults = [];
+			loadState = 'ready';
 		} catch (value) {
-			error = userError(value, m.duplicates_load_error());
+			if (!current()) return;
+			// Never keep cases of a previous load next to a failure.
+			items = [];
+			total = 0;
+			mergeAuthors = [];
+			initialPairIds = [];
+			canonicalAuthorId = null;
+			loadError = userError(value, m.duplicates_load_error());
+			loadState = 'error';
 		} finally {
-			loading = false;
-			if (!saving) {
+			if (current() && !saving) {
 				busyTitle = '';
 				busyDetail = '';
 			}
 		}
+	}
+
+	function showQueue(queue: 'pending' | 'deferred') {
+		requestedDuplicateId = null;
+		status = queue;
+		void load();
+	}
+
+	// Evidence codes in working terms. Unknown codes get a generic label for validators; administrators also
+	// see the code itself, which helps diagnose the scorer.
+	const familyLabels: Record<string, () => string> = {
+		same_institution: m.duplicates_family_same_institution,
+		shared_coauthor: m.duplicates_family_shared_coauthor,
+		shared_work: m.duplicates_family_shared_work,
+		same_verified_orcid: m.duplicates_family_same_verified_orcid,
+		corroborated_public_orcid: m.duplicates_family_corroborated_public_orcid,
+		institutional_person_profile: m.duplicates_family_institutional_person_profile
+	};
+	const vetoLabels: Record<string, () => string> = {
+		different_projects: m.duplicates_veto_different_projects,
+		incompatible_name_or_surnames: m.duplicates_veto_incompatible_name_or_surnames,
+		different_verified_orcid: m.duplicates_veto_different_verified_orcid,
+		profile_contains_conflicting_verified_orcids: m.duplicates_veto_profile_contains_conflicting_verified_orcids,
+		prior_human_different: m.duplicates_veto_prior_human_different,
+		distinct_source_authorship_positions: m.duplicates_veto_distinct_source_authorship_positions,
+		institutional_identifier_conflicts_with_verified_orcid: m.duplicates_veto_institutional_identifier_conflicts_with_verified_orcid,
+		corroborated_distinct_person_names: m.duplicates_veto_corroborated_distinct_person_names
+	};
+
+	function evidenceLabels(codes: string[], labels: Record<string, () => string>, unknown: () => string): string {
+		const out: string[] = [];
+		for (const code of codes) {
+			const known = Object.hasOwn(labels, code) ? labels[code]() : null;
+			const text = known ?? (isAdmin ? `${unknown()} (${code})` : unknown());
+			if (!out.includes(text)) out.push(text);
+		}
+		return out.join(', ');
 	}
 
 	async function searchAuthors() {
@@ -158,7 +227,8 @@
 		if (saving) return;
 		saving = true;
 		try {
-			goldMetrics = await labelAuthorMergeGold(id, label);
+			const result = await labelAuthorMergeGold(id, label);
+			if (isAdmin) goldMetrics = result;
 		} catch (value) {
 			error = userError(value, m.duplicates_gold_error());
 		} finally {
@@ -221,6 +291,8 @@
 	}
 </script>
 
+<svelte:head><title>{m.duplicates_title()} · AcademicNetwork</title></svelte:head>
+
 <div class="app-page max-w-6xl">
 	<a href="/validation" class="text-sm text-indigo-700 hover:underline">{m.validation_back()}</a>
 	<header class="page-header">
@@ -230,14 +302,19 @@
 		</div>
 	</header>
 	<nav class="tabs" aria-label={m.duplicates_title()}>
-		<button onclick={() => { requestedDuplicateId = null; status = 'pending'; void load(); }} class="tab {status === 'pending' ? 'tab-active' : ''}">{m.duplicates_pending({ count: pendingTotal })}</button>
-		<button onclick={() => { requestedDuplicateId = null; status = 'deferred'; void load(); }} class="tab {status === 'deferred' ? 'tab-active' : ''}">{m.duplicates_deferred({ count: deferredTotal })}</button>
+		<button onclick={() => showQueue('pending')} aria-pressed={status === 'pending'} class="tab {status === 'pending' ? 'tab-active' : ''}">{loadState === 'ready' ? m.duplicates_pending({ count: pendingTotal }) : m.duplicates_pending_plain()}</button>
+		<button onclick={() => showQueue('deferred')} aria-pressed={status === 'deferred'} class="tab {status === 'deferred' ? 'tab-active' : ''}">{loadState === 'ready' ? m.duplicates_deferred({ count: deferredTotal }) : m.duplicates_deferred_plain()}</button>
 	</nav>
 
 	{#if notice}<div class="notice-success" role="status">{notice}</div>{/if}
 	{#if error}<div class="notice-error" role="alert">{error}</div>{/if}
-	{#if loading}
-		<div class="surface animate-pulse p-8"><div class="h-48 rounded bg-gray-100"></div></div>
+	{#if loadState === 'loading'}
+		<div class="surface animate-pulse p-8" aria-busy="true"><p class="sr-only" role="status">{m.common_loading()}</p><div class="h-48 rounded bg-gray-100" aria-hidden="true"></div></div>
+	{:else if loadState === 'error'}
+		<div class="surface p-6" role="alert">
+			<p class="text-sm text-gray-800">{loadError}</p>
+			<button type="button" class="btn-secondary mt-4" onclick={() => void load()}>{m.common_retry()}</button>
+		</div>
 	{:else if items[0]}
 		{@const item = items[0]}
 		<section class="surface">
@@ -260,8 +337,8 @@
 					<div class="metric-cell"><dt class="metric-label">{m.duplicates_smaller_overlap()}</dt><dd class="metric-value text-lg">{percent(item.evidence.publication_overlap)}</dd></div>
 					<div class="metric-cell"><dt class="metric-label">{m.duplicates_shared_coauthors()}</dt><dd class="metric-value text-lg">{item.evidence.shared_coauthors_count ?? 0}</dd></div>
 				</dl>
-				{#if item.evidence.independent_evidence_families?.length}<p class="mt-3 text-sm text-gray-600">{m.duplicates_independent_signals({ signals: item.evidence.independent_evidence_families.join(', ') })}</p>{/if}
-				{#if item.evidence.hard_vetoes?.length}<p class="mt-2 text-sm font-medium text-red-700">{m.duplicates_contradictions({ items: item.evidence.hard_vetoes.join(', ') })}</p>{/if}
+				{#if item.evidence.independent_evidence_families?.length}<p class="mt-3 text-sm text-gray-600">{m.duplicates_independent_signals({ signals: evidenceLabels(item.evidence.independent_evidence_families, familyLabels, m.duplicates_family_other) })}</p>{/if}
+				{#if item.evidence.hard_vetoes?.length}<p class="mt-2 text-sm font-medium text-red-700">{m.duplicates_contradictions({ items: evidenceLabels(item.evidence.hard_vetoes, vetoLabels, m.duplicates_veto_other) })}</p>{/if}
 				{#if item.evidence.shared_publication_titles?.length}<ul class="mt-4 list-disc space-y-1 pl-5 text-sm text-gray-700">{#each item.evidence.shared_publication_titles as title}<li>{title}</li>{/each}</ul>{/if}
 
 				<div class="mt-6 border-t border-gray-200 pt-5">
@@ -294,6 +371,11 @@
 				</div>
 			</div>
 		</section>
+	{:else if !isAdmin && pendingTotal === 0 && deferredTotal === 0}
+		<div class="empty-state" role="status">
+			<p>{m.duplicates_done_validator()}</p>
+			<a href="/validation" class="btn-secondary mt-4 inline-block">{m.validation_back()}</a>
+		</div>
 	{:else}
 		<div class="empty-state">{m.duplicates_empty()}</div>
 	{/if}
@@ -301,13 +383,18 @@
 	<section class="surface p-6">
 		<h2 class="text-lg font-semibold text-gray-900">{m.duplicates_history()}</h2>
 		<p class="mt-1 text-sm text-gray-600">{m.duplicates_history_help()}</p>
-		{#if goldMetrics}<div class="mt-4 rounded-lg border p-3 text-sm {goldMetrics.enabled ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-red-200 bg-red-50 text-red-800'}">Scorer {goldMetrics.scorer_version}: {goldMetrics.enabled ? m.duplicates_auto_enabled() : m.duplicates_auto_paused()} · {m.duplicates_gold_precision({ precision: percent(goldMetrics.precision ?? undefined), count: goldMetrics.adjudicated_pairs })}</div>{/if}
+		{#if loadState === 'loading'}
+			<p class="mt-4 text-sm text-gray-500">{m.common_loading()}</p>
+		{:else if loadState === 'error'}
+			<p class="mt-4 text-sm text-gray-500">{m.duplicates_history_unavailable()}</p>
+		{:else}
+		{#if isAdmin && goldMetrics}<div class="mt-4 rounded-lg border p-3 text-sm {goldMetrics.enabled ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-red-200 bg-red-50 text-red-800'}">{#if isAdmin}Scorer {goldMetrics.scorer_version}: {/if}{goldMetrics.enabled ? m.duplicates_auto_enabled() : m.duplicates_auto_paused()} · {m.duplicates_gold_precision({ precision: percent(goldMetrics.precision ?? undefined), count: goldMetrics.adjudicated_pairs })}</div>{/if}
 		{#if merges.length}
 			<div class="mt-4 divide-y">
 				{#each merges as merge, mergeIndex}
 					<div class="py-4 text-sm">
 						<div class="flex flex-wrap items-start justify-between gap-3">
-							<div><p class="font-medium text-gray-900">{merge.source_name} → {merge.target_name}</p><p class="mt-1 text-gray-500">{merge.automatic ? m.duplicates_automatic() : m.duplicates_manual()} · {merge.scorer_version ?? m.duplicates_no_version()} · {percent(merge.evidence.score)}{#if merge.merge_batch_id} · {m.duplicates_batch({ id: merge.merge_batch_id.slice(0, 8) })}{/if}</p></div>
+							<div><p class="font-medium text-gray-900">{merge.source_name} → {merge.target_name}</p><p class="mt-1 text-gray-500">{merge.automatic ? m.duplicates_automatic() : m.duplicates_manual()}{#if isAdmin} · {merge.scorer_version ?? m.duplicates_no_version()}{/if} · {percent(merge.evidence.score)}{#if isAdmin && merge.merge_batch_id} · {m.duplicates_batch({ id: merge.merge_batch_id.slice(0, 8) })}{/if}</p></div>
 							{#if !merge.undone_at}
 								{#if merge.merge_batch_id && merges.findIndex((item) => item.merge_batch_id === merge.merge_batch_id) === mergeIndex}<button onclick={() => void undoMergeBatch(merge.merge_batch_id!)} disabled={saving} class="rounded border border-red-200 px-3 py-1.5 font-medium text-red-700 disabled:opacity-40">{m.duplicates_undo_batch()}</button>{:else if !merge.merge_batch_id}<button onclick={() => void undoMerge(merge.id)} disabled={saving} class="rounded border border-red-200 px-3 py-1.5 font-medium text-red-700 disabled:opacity-40">{m.duplicates_undo()}</button>{/if}
 							{:else}<span class="rounded bg-gray-100 px-2 py-1 text-gray-600">{m.duplicates_undone()}</span>{/if}
@@ -317,6 +404,7 @@
 				{/each}
 			</div>
 		{:else}<p class="mt-4 text-sm text-gray-500">{m.duplicates_no_history()}</p>{/if}
+		{/if}
 	</section>
 </div>
 

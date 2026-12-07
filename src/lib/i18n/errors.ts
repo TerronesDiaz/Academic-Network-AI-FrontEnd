@@ -7,6 +7,7 @@ type MessageFunction = (params?: never) => string;
 
 const errorMessages: Record<string, MessageFunction> = {
 	'auth.authentication_required': m.error_authentication_required,
+	'auth.session_changed': m.error_session_changed,
 	'auth.invalid_credentials': m.error_invalid_credentials,
 	'auth.inactive_user': m.error_inactive_user,
 	'project.not_found': m.error_project_not_found,

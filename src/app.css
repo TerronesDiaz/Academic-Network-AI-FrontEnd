@@ -107,6 +107,59 @@
 		@apply hover:bg-gray-50;
 	}
 
+	/* Phones: a .stacked-rows table shows each row as an entry, the row heading (title or name) at full width
+	   and the other cells on one wrapped line of small gray text below, each preceded by its data-label. The
+	   sort headers become a wrapped line of buttons; headers with no button (no sort, no help) are dropped. */
+	@media (width < 40rem) {
+		.stacked-rows,
+		.stacked-rows tbody,
+		.stacked-rows tbody tr {
+			@apply block;
+		}
+
+		.stacked-rows thead tr {
+			@apply flex flex-wrap gap-x-4 gap-y-1 px-4 py-2;
+		}
+
+		.stacked-rows thead th {
+			@apply p-0;
+		}
+
+		.stacked-rows thead th:not(:has(button)),
+		.stacked-rows thead:not(:has(button)) {
+			@apply hidden;
+		}
+
+		.stacked-rows tbody tr {
+			@apply px-4 py-3 break-words;
+		}
+
+		.stacked-rows tbody th {
+			@apply mb-1 flow-root p-0;
+		}
+
+		.stacked-rows tbody td {
+			@apply inline p-0 text-xs text-gray-600;
+		}
+
+		.stacked-rows tbody td + td::before {
+			content: ' · ';
+		}
+
+		.stacked-rows tbody td[data-label]::before {
+			content: attr(data-label) ': ';
+		}
+
+		.stacked-rows tbody td + td[data-label]::before {
+			content: ' · ' attr(data-label) ': ';
+		}
+
+		/* A rank number stays on the heading's first line, left of the name. */
+		.stacked-rows tbody td.stacked-rank {
+			@apply float-left mr-2 text-sm;
+		}
+	}
+
 	.metric-strip {
 		@apply grid overflow-hidden rounded-lg border border-gray-200 bg-white sm:grid-cols-2 lg:grid-cols-4;
 	}
@@ -192,6 +245,10 @@
 
 	.notice-success {
 		@apply border-l-2 border-emerald-600 bg-emerald-50 px-4 py-3 text-sm text-emerald-800;
+	}
+
+	.notice-neutral {
+		@apply border-l-2 border-gray-400 bg-gray-50 px-4 py-3 text-sm text-gray-800;
 	}
 
 	.notice-warning {

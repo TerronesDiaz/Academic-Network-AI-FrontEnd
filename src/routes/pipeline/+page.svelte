@@ -2,6 +2,8 @@
 	import { browser } from '$app/environment';
 	import { goto } from '$app/navigation';
 	import { auth } from '$lib/auth';
+	import { role } from '$lib/role';
+	import StatusMessage from '$lib/components/StatusMessage.svelte';
 	import { listPipelineRuns, listEnrichmentRuns, launchPipelineRun, getLLMSummary, getLLMModels } from '$lib/api/client';
 	import type { PipelineRun, EnrichmentRunStats, EnrichmentDeferral, LLMSummary, LLMCatalogResponse } from '$lib/api/types';
 	import { ApiClientError, userError } from '$lib/i18n/errors';
@@ -13,6 +15,10 @@
 	let llmSummary = $state<LLMSummary | null>(null);
 	let loading = $state(true);
 	let error = $state('');
+	// A commercial installation does not serve the pipeline tools (the API answers 404): say so instead of
+	// reporting a failure or an empty history.
+	let notServed = $state(false);
+	let unavailable = $derived(!$role.internalTools || notServed);
 	let activeTab = $state<'runs' | 'enrichment' | 'launch'>('runs');
 	let selectedEnrichmentRunId = $state('');
 	let showDeferrals = $state(false);
@@ -73,6 +79,7 @@
 	async function fetchData() {
 		loading = true;
 		error = '';
+		notServed = false;
 		try {
 			const [runsData, enrichData, llmData] = await Promise.all([
 				listPipelineRuns({ limit: 50 }),
@@ -83,14 +90,15 @@
 			enrichmentRuns = enrichData.items;
 			llmSummary = llmData;
 		} catch (e) {
-			error = userError(e, m.pipeline_load_failed());
+			if (e instanceof ApiClientError && e.status === 404) notServed = true;
+			else error = userError(e, m.pipeline_load_failed());
 		} finally {
 			loading = false;
 		}
 	}
 
 	$effect(() => {
-		if (browser && $auth) fetchData();
+		if (browser && $auth && $role.internalTools) fetchData();
 	});
 
 	async function loadLLMCatalog() {
@@ -256,9 +264,17 @@
 	}
 </script>
 
+<svelte:head><title>Pipeline · AcademicNetwork</title></svelte:head>
+
 <div class="app-page">
 	<header class="page-header"><h1 class="page-heading">Pipeline</h1></header>
 
+	{#if unavailable}
+		<div class="empty-state">
+			<p class="text-base font-medium text-gray-700">{m.pipeline_unavailable_title()}</p>
+			<p class="mt-1">{m.pipeline_unavailable_help()}</p>
+		</div>
+	{:else}
 	<div class="tabs overflow-x-auto" role="tablist" aria-label={m.pipeline_views()}>
 		<button
 			role="tab"
@@ -277,10 +293,6 @@
 			onclick={() => (activeTab = 'launch')}>{m.pipeline_launch()}</button>
 	</div>
 
-	{#if error}
-		<div role="alert" class="notice-error">{error}</div>
-	{/if}
-
 	{#if loading && activeTab !== 'launch'}
 		<div class="surface p-8 animate-pulse">
 			{#each Array(5) as _}
@@ -293,6 +305,9 @@
 				</div>
 			{/each}
 		</div>
+	{:else if error && activeTab !== 'launch'}
+		<!-- A failed load is never shown as an empty history: only the error and a way to try again. -->
+		<StatusMessage message={error} onretry={() => void fetchData()} />
 	{:else if activeTab === 'runs'}
 		{#if llmSummary && llmSummary.total_calls > 0}
 			<section>
@@ -686,5 +701,6 @@
 				</button>
 			</div>
 		</div>
+	{/if}
 	{/if}
 </div>
